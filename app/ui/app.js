@@ -4,6 +4,7 @@ const tauri = window.__TAURI__;
 const backend = {
   call: (cmd, args) => tauri.core.invoke(cmd, args),
   onChange: (fn) => tauri.event.listen("devices-changed", (e) => fn(e.payload)),
+  onDpiChange: (fn) => tauri.event.listen("dpi-changed", (e) => fn(e.payload)),
 };
 
 let devices = [];
@@ -20,6 +21,7 @@ const EFFECT_NAMES = { off: "Off", static: "Static", breathing: "Breathing", spe
 const lightZone = new Map();
 const lastColor = new Map();
 const stageDraft = new Map();
+let emptyRetryTimer = null;
 
 const chevron = '<svg viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M1.5 3.5 5 7l3.5-3.5"/></svg>';
 const tick = '<svg viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M1.5 5.2 4 7.6l4.5-5"/></svg>';
@@ -418,8 +420,24 @@ async function refresh(rescan = false) {
   }
 }
 
+function applyDpiChange(change) {
+  const d = devices.find((device) => device.key === change.key);
+  if (!d) return;
+  d.dpi = change.dpi;
+  d.stages = change.stages;
+  renderList();
+  if (view === "device" && selectedKey === d.key && !stageDraft.has(d.key)) renderPanel();
+}
+
 function apply(next) {
   devices = next;
+  clearTimeout(emptyRetryTimer);
+  emptyRetryTimer = null;
+  if (!devices.length) {
+    // Wireless receivers remain present while the mouse sleeps. Retry until it
+    // wakes so the user doesn't have to press Rescan after moving the mouse.
+    emptyRetryTimer = setTimeout(() => refresh(false).catch(() => {}), 2000);
+  }
   if (!devices.some((d) => d.key === selectedKey)) {
     selectedKey = (devices.find((d) => d.kind === "mouse") ?? devices[0])?.key ?? null;
   }
@@ -435,5 +453,6 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && view === "settings") setView("device");
 });
 backend.onChange(apply);
+backend.onDpiChange(applyDpiChange);
 skeleton();
 backend.call("get_settings").then(applySettings, () => {}).finally(() => refresh(false));

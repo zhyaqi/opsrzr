@@ -10,6 +10,7 @@ It talks to devices directly over HID and ships with a catalog of over 300 Razer
 
 - DPI, with a slider or typed value
 - DPI stages (up to 5), including which stage is active
+- Live DPI-stage updates and an instant bottom-right desktop notification, even while the main window is in the tray
 - Polling rate
 - Lighting: off, static, breathing, spectrum, plus brightness, per zone
 - Battery level on wireless devices

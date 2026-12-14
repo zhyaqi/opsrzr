@@ -6,19 +6,29 @@ mod settings;
 use opsrzr_core::{scan, Capability, Device, Dpi, DpiStages, Effect, HidApi, Kind, LiveEffect};
 use serde::Serialize;
 use settings::{Settings, SettingsView};
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WebviewWindowBuilder, WindowEvent};
+use tauri::{
+    AppHandle, Emitter, Manager, PhysicalPosition, RunEvent, State, WebviewWindow,
+    WebviewWindowBuilder, WindowEvent,
+};
 use tauri_plugin_autostart::ManagerExt;
+#[cfg(windows)]
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+};
 
 const AUTOSTART_ARG: &str = "--autostart";
 const TRAY_ID: &str = "main";
+const TOAST_ID: &str = "dpi-toast";
 
 struct Devices {
     api: HidApi,
     list: Vec<Device>,
+    last_dpi: HashMap<String, Dpi>,
 }
 
 type Shared = Mutex<Devices>;
@@ -49,6 +59,16 @@ struct DeviceView {
     leds: Vec<LedView>,
     lighting: bool,
 }
+
+#[derive(Clone, Serialize)]
+struct DpiChange {
+    key: String,
+    name: String,
+    dpi: Dpi,
+    stages: DpiStages,
+}
+
+type ToastState = Mutex<Option<DpiChange>>;
 
 fn view(d: &Device) -> DeviceView {
     let i = &d.info;
@@ -87,6 +107,28 @@ fn with_device<T>(state: &State<Shared>, key: &str, f: impl FnOnce(&Device) -> o
     f(dev).map_err(|e| e.to_string())
 }
 
+fn with_dpi_device<T>(
+    state: &State<Shared>,
+    key: &str,
+    f: impl FnOnce(&Device) -> opsrzr_core::Result<T>,
+) -> Result<T, String> {
+    let mut guard = state.lock().map_err(|_| "device state poisoned".to_string())?;
+    let result = {
+        let dev = guard.list.iter().find(|d| d.path == key).ok_or("device disconnected")?;
+        f(dev).map_err(|e| e.to_string())?
+    };
+    if let Some(dpi) = guard.list.iter().find(|d| d.path == key).and_then(|d| d.dpi().ok()) {
+        guard.last_dpi.insert(key.to_owned(), dpi);
+    }
+    Ok(result)
+}
+
+fn rescan_devices(devices: &mut Devices) -> Vec<DeviceView> {
+    devices.list = scan(&mut devices.api);
+    devices.last_dpi.clear();
+    devices.list.iter().map(view).collect()
+}
+
 #[tauri::command]
 fn list_devices(state: State<Shared>) -> Vec<DeviceView> {
     let guard = state.lock().unwrap();
@@ -96,20 +138,18 @@ fn list_devices(state: State<Shared>) -> Vec<DeviceView> {
 #[tauri::command]
 fn rescan(state: State<Shared>) -> Vec<DeviceView> {
     let mut guard = state.lock().unwrap();
-    let Devices { api, list } = &mut *guard;
-    *list = scan(api);
-    list.iter().map(view).collect()
+    rescan_devices(&mut guard)
 }
 
 #[tauri::command]
 fn set_dpi(state: State<Shared>, key: String, x: u16, y: u16) -> Result<(), String> {
-    with_device(&state, &key, |d| d.set_dpi(Dpi { x, y }))
+    with_dpi_device(&state, &key, |d| d.set_dpi(Dpi { x, y }))
 }
 
 #[tauri::command]
 fn set_stages(state: State<Shared>, key: String, stages: Vec<u16>, active: u8) -> Result<(), String> {
     let s = DpiStages { active, stages: stages.into_iter().map(|v| Dpi { x: v, y: v }).collect() };
-    with_device(&state, &key, |d| d.set_dpi_stages(&s))
+    with_dpi_device(&state, &key, |d| d.set_dpi_stages(&s))
 }
 
 #[tauri::command]
@@ -125,6 +165,138 @@ fn set_brightness(state: State<Shared>, key: String, led: u8, value: u8) -> Resu
 #[tauri::command]
 fn set_effect(state: State<Shared>, key: String, led: u8, effect: Effect) -> Result<(), String> {
     with_device(&state, &key, |d| d.set_effect(led, effect))
+}
+
+fn has_dpi_stages(device: &Device) -> bool {
+    !device.info.known || device.info.has(Capability::DpiStages)
+}
+
+fn dpi_change(device: &Device, dpi: Dpi) -> Option<DpiChange> {
+    let mut stages = device.dpi_stages().ok()?;
+    let saved = (stages.active as usize)
+        .checked_sub(1)
+        .and_then(|index| stages.stages.get(index));
+    let saved_matches = saved == Some(&dpi);
+    if !saved_matches {
+        if let Some(index) = stages.stages.iter().position(|stage| *stage == dpi) {
+            stages.active = index as u8 + 1;
+        }
+    }
+    Some(DpiChange {
+        key: device.path.clone(),
+        name: device.info.name.strip_prefix("Razer ").unwrap_or(&device.info.name).to_owned(),
+        dpi,
+        stages,
+    })
+}
+
+#[tauri::command]
+fn get_dpi_toast(state: State<ToastState>) -> Option<DpiChange> {
+    state.lock().ok().and_then(|toast| toast.clone())
+}
+
+#[tauri::command]
+fn hide_dpi_toast(app: AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window(TOAST_ID) {
+        window.hide().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn position_toast(window: &WebviewWindow) -> tauri::Result<()> {
+    if let Some(monitor) = window.primary_monitor()?.or(window.current_monitor()?) {
+        let area = monitor.work_area();
+        let size = window.outer_size()?;
+        let scale = monitor.scale_factor();
+        let left = area.position.x;
+        let top = area.position.y;
+        let width = area.size.width as i32;
+        let height = area.size.height as i32;
+        let margin = (16.0 * scale).round() as i32;
+        let x = left + width - size.width as i32 - margin;
+        let y = top + height - size.height as i32 - margin;
+        window.set_position(PhysicalPosition::new(x, y))?;
+    }
+    Ok(())
+}
+
+fn show_dpi_toast(app: &AppHandle, change: DpiChange) {
+    if let Ok(mut state) = app.state::<ToastState>().lock() {
+        *state = Some(change.clone());
+    }
+    let Some(window) = app.get_webview_window(TOAST_ID) else {
+        return;
+    };
+    let _ = position_toast(&window);
+    let _ = window.set_always_on_top(true);
+    #[cfg(windows)]
+    if let Ok(hwnd) = window.hwnd() {
+        // Notifications must never take focus away from a game or another app.
+        unsafe {
+            SetWindowPos(
+                hwnd.0 as _,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window.show();
+    }
+    let _ = app.emit_to(TOAST_ID, "dpi-toast", change);
+}
+
+fn start_dpi_monitor(app: AppHandle) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_millis(120));
+
+        let changes = {
+            let state = app.state::<Shared>();
+            let Ok(mut devices) = state.lock() else {
+                continue;
+            };
+            let candidates: Vec<(usize, String)> = devices
+                .list
+                .iter()
+                .enumerate()
+                .filter(|(_, device)| has_dpi_stages(device))
+                .map(|(index, device)| (index, device.path.clone()))
+                .collect();
+            let mut changes = Vec::new();
+            let mut updates = Vec::new();
+
+            for (index, key) in candidates {
+                let Ok(dpi) = devices.list[index].dpi() else {
+                    continue;
+                };
+                match devices.last_dpi.get(&key).copied() {
+                    None => updates.push((key, dpi)),
+                    Some(previous) if previous != dpi => {
+                        if let Some(change) = dpi_change(&devices.list[index], dpi) {
+                            updates.push((key, dpi));
+                            changes.push(change);
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
+
+            for (key, dpi) in updates {
+                devices.last_dpi.insert(key, dpi);
+            }
+            changes
+        };
+
+        for change in changes {
+            show_dpi_toast(&app, change.clone());
+            let _ = app.emit("dpi-changed", change);
+        }
+    });
 }
 
 type Prefs = Mutex<Settings>;
@@ -226,7 +398,8 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_window(app)))
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec![AUTOSTART_ARG])))
-        .manage::<Shared>(Mutex::new(Devices { api, list }))
+        .manage::<Shared>(Mutex::new(Devices { api, list, last_dpi: HashMap::new() }))
+        .manage::<ToastState>(Mutex::new(None))
         .setup(|app| {
             let handle = app.handle().clone();
             let prefs = Settings::load(&handle);
@@ -243,6 +416,7 @@ fn main() {
             app.manage::<Prefs>(Mutex::new(prefs));
             build_tray(&handle)?;
             sync_tray(&handle);
+            let monitor_handle = handle.clone();
             std::thread::spawn(move || {
                 let mut watcher = match HidApi::new() {
                     Ok(a) => a,
@@ -260,14 +434,13 @@ fn main() {
                         let state = handle.state::<Shared>();
                         let views = {
                             let mut guard = state.lock().unwrap();
-                            let Devices { api, list } = &mut *guard;
-                            *list = scan(api);
-                            list.iter().map(view).collect::<Vec<_>>()
+                            rescan_devices(&mut guard)
                         };
                         let _ = handle.emit("devices-changed", views);
                     }
                 }
             });
+            start_dpi_monitor(monitor_handle);
             Ok(())
         })
         .on_window_event(|window, event| match event {
@@ -285,7 +458,17 @@ fn main() {
             _ => {}
         })
         .invoke_handler(tauri::generate_handler![
-            list_devices, rescan, set_dpi, set_stages, set_polling, set_brightness, set_effect, get_settings, set_settings
+            list_devices,
+            rescan,
+            get_dpi_toast,
+            hide_dpi_toast,
+            set_dpi,
+            set_stages,
+            set_polling,
+            set_brightness,
+            set_effect,
+            get_settings,
+            set_settings
         ])
         .build(tauri::generate_context!())
         .expect("error while running opsrzr")
