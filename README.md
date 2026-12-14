@@ -17,6 +17,12 @@ It talks to devices directly over HID and ships with a catalog of over 300 Razer
 - Lives in the tray, optional start at sign-in, dark and light themes
 - Works while Synapse is running
 
+## DPI notifications
+
+Pressing the mouse's DPI button updates opsrzr immediately and shows the current DPI and stage in a bottom-right desktop notification. The notification also works while the main window is closed to the tray, stays above other windows, and does not take focus.
+
+![DPI notification](docs/dpi-notification.png)
+
 ## opsrzr vs Razer Synapse
 
 Measured on the same Windows 11 PC with a DeathAdder V2 Mini connected: Synapse 4.0.896 against opsrzr 0.2.1, both left idle. RAM is the private working set (what Task Manager shows as Memory) added up over every process each app runs, including Synapse's background services.
