@@ -19,7 +19,7 @@ It talks to devices directly over HID and ships with a catalog of over 300 Razer
 
 ## DPI notifications
 
-Pressing the mouse's DPI button updates opsrzr immediately and shows the current DPI and stage in a bottom-right desktop notification. The notification also works while the main window is closed to the tray, stays above other windows, and does not take focus.
+Pressing the mouse's DPI button updates opsrzr immediately and shows the current DPI and stage in a bottom-right desktop notification. The notification also works while the main window is closed to the tray, stays above other windows, does not take focus, lets pointer input pass through to the window underneath, and hides completely after fading out.
 
 ![DPI notification](docs/dpi-notification.png)
 

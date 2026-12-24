@@ -18,7 +18,8 @@ use tauri::{
 use tauri_plugin_autostart::ManagerExt;
 #[cfg(windows)]
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SetWindowPos, ShowWindowAsync, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SW_HIDE,
 };
 
 const AUTOSTART_ARG: &str = "--autostart";
@@ -68,7 +69,13 @@ struct DpiChange {
     stages: DpiStages,
 }
 
-type ToastState = Mutex<Option<DpiChange>>;
+#[derive(Default)]
+struct ToastData {
+    change: Option<DpiChange>,
+    generation: u64,
+}
+
+type ToastState = Mutex<ToastData>;
 
 fn view(d: &Device) -> DeviceView {
     let i = &d.info;
@@ -192,15 +199,26 @@ fn dpi_change(device: &Device, dpi: Dpi) -> Option<DpiChange> {
 
 #[tauri::command]
 fn get_dpi_toast(state: State<ToastState>) -> Option<DpiChange> {
-    state.lock().ok().and_then(|toast| toast.clone())
+    state.lock().ok().and_then(|toast| toast.change.clone())
+}
+
+fn hide_toast_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window(TOAST_ID) {
+        let _ = window.hide();
+        #[cfg(windows)]
+        if let Ok(hwnd) = window.hwnd() {
+            // Tauri hide plus an explicit Win32 hide prevents a transparent
+            // WebView from lingering above the desktop after its animation.
+            unsafe {
+                ShowWindowAsync(hwnd.0 as _, SW_HIDE);
+            }
+        }
+    }
 }
 
 #[tauri::command]
-fn hide_dpi_toast(app: AppHandle) -> Result<(), String> {
-    if let Some(window) = app.get_webview_window(TOAST_ID) {
-        window.hide().map_err(|e| e.to_string())?;
-    }
-    Ok(())
+fn hide_dpi_toast(app: AppHandle) {
+    hide_toast_window(&app);
 }
 
 fn position_toast(window: &WebviewWindow) -> tauri::Result<()> {
@@ -221,14 +239,19 @@ fn position_toast(window: &WebviewWindow) -> tauri::Result<()> {
 }
 
 fn show_dpi_toast(app: &AppHandle, change: DpiChange) {
-    if let Ok(mut state) = app.state::<ToastState>().lock() {
-        *state = Some(change.clone());
-    }
+    let generation = if let Ok(mut state) = app.state::<ToastState>().lock() {
+        state.generation = state.generation.wrapping_add(1);
+        state.change = Some(change.clone());
+        state.generation
+    } else {
+        return;
+    };
     let Some(window) = app.get_webview_window(TOAST_ID) else {
         return;
     };
     let _ = position_toast(&window);
     let _ = window.set_always_on_top(true);
+    let _ = window.set_ignore_cursor_events(true);
     #[cfg(windows)]
     if let Ok(hwnd) = window.hwnd() {
         // Notifications must never take focus away from a game or another app.
@@ -249,6 +272,28 @@ fn show_dpi_toast(app: &AppHandle, change: DpiChange) {
         let _ = window.show();
     }
     let _ = app.emit_to(TOAST_ID, "dpi-toast", change);
+
+    // The page normally hides itself after fading out. Keep a backend fallback
+    // so a stalled WebView can never leave an invisible click-blocking window.
+    let hide_app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(2800));
+        let should_hide = hide_app
+            .state::<ToastState>()
+            .lock()
+            .map(|mut state| {
+                if state.generation == generation {
+                    state.change = None;
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+        if should_hide {
+            hide_toast_window(&hide_app);
+        }
+    });
 }
 
 fn start_dpi_monitor(app: AppHandle) {
@@ -399,7 +444,7 @@ fn main() {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_window(app)))
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec![AUTOSTART_ARG])))
         .manage::<Shared>(Mutex::new(Devices { api, list, last_dpi: HashMap::new() }))
-        .manage::<ToastState>(Mutex::new(None))
+        .manage::<ToastState>(Mutex::new(ToastData::default()))
         .setup(|app| {
             let handle = app.handle().clone();
             let prefs = Settings::load(&handle);
@@ -416,6 +461,9 @@ fn main() {
             app.manage::<Prefs>(Mutex::new(prefs));
             build_tray(&handle)?;
             sync_tray(&handle);
+            if let Some(toast) = app.get_webview_window(TOAST_ID) {
+                let _ = toast.set_ignore_cursor_events(true);
+            }
             let monitor_handle = handle.clone();
             std::thread::spawn(move || {
                 let mut watcher = match HidApi::new() {
